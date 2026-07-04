@@ -1,16 +1,15 @@
-// Package discovery provides a unified facade for distributed service discovery.
-//
-// This file contains the auto-registration integration: DiscoveryConfig struct
+// Package autoreg provides auto-registration integration: DiscoveryConfig struct
 // and AutoRegister function that automatically creates the appropriate provider
 // based on configuration type, registers the service instance, starts heartbeat,
 // and returns a shutdown function for graceful deregistration.
-package discovery
+package autoreg
 
 import (
 	"fmt"
 	"log"
 	"time"
 
+	"github.com/bufgot/discovery"
 	"github.com/bufgot/discovery/providers/etcd"
 	"github.com/bufgot/discovery/providers/eureka"
 	"github.com/bufgot/discovery/providers/nacos"
@@ -89,12 +88,12 @@ type DiscoveryConfig struct {
 //	cfg.LoadLocal(&myAppConfig{})
 //
 //	// Auto-register to the configured registry
-//	app, shutdown, err := discovery.AutoRegister(&myAppConfig.Discovery)
+//	app, shutdown, err := autoreg.AutoRegister(&myAppConfig.Discovery)
 //	if err != nil { log.Fatal(err) }
 //	defer shutdown()
 //
 //	// App is now registered; use app.Discover / app.Watch as needed.
-func AutoRegister(cfg *DiscoveryConfig) (*App, func(), error) {
+func AutoRegister(cfg *DiscoveryConfig) (*discovery.App, func(), error) {
 	if cfg == nil || !cfg.Enabled {
 		log.Println("[discovery] auto-registration disabled or no config")
 		return nil, func() {}, nil
@@ -109,13 +108,13 @@ func AutoRegister(cfg *DiscoveryConfig) (*App, func(), error) {
 	}
 
 	// Build ServiceInstance from config fields
-	instance := &ServiceInstance{
+	instance := &discovery.ServiceInstance{
 		ID:       cfg.InstanceID,
 		Name:     cfg.ServiceName,
 		IP:       cfg.IP,
 		Port:     cfg.Port,
 		Metadata: cfg.Metadata,
-		Status:   StatusUp,
+		Status:   discovery.StatusUp,
 		// TTL = 2 * HeartbeatInterval so the provider's heartbeat ticker
 		// (which fires at TTL/2) matches the desired HeartbeatInterval.
 		TTL: cfg.HeartbeatInterval * 2,
@@ -130,7 +129,7 @@ func AutoRegister(cfg *DiscoveryConfig) (*App, func(), error) {
 		return nil, nil, fmt.Errorf("discovery: create provider: %w", err)
 	}
 
-	app := New(provider)
+	app := discovery.New(provider)
 
 	if err := app.Register(instance); err != nil {
 		return nil, nil, fmt.Errorf("discovery: register %s/%s: %w", instance.Name, instance.ID, err)
@@ -151,7 +150,7 @@ func AutoRegister(cfg *DiscoveryConfig) (*App, func(), error) {
 }
 
 // createProvider instantiates the appropriate Provider based on cfg.Type.
-func createProvider(cfg *DiscoveryConfig) (Discovery, error) {
+func createProvider(cfg *DiscoveryConfig) (discovery.Discovery, error) {
 	switch cfg.Type {
 	case "eureka":
 		return createEurekaProvider(cfg), nil
