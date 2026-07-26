@@ -3,7 +3,7 @@ module github.com/bufgot/discovery
 go 1.26
 
 require (
-	github.com/bufgot/config v0.0.0
+	github.com/bufgot/config v0.0.1
 	github.com/spf13/viper v1.18.2
 	go.etcd.io/etcd/client/v3 v3.7.1
 )
