@@ -10,8 +10,9 @@
 package eureka
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
-	"encoding/xml"
 	"fmt"
 	"io"
 	"log"
@@ -53,6 +54,9 @@ type Provider struct {
 	// Watcher channels, keyed by service name.
 	watchers   map[string][]chan []*discovery.ServiceInstance
 	watchersMu sync.Mutex
+
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // New creates a new Eureka Provider.
@@ -67,12 +71,16 @@ func New(cfg Config) *Provider {
 
 	log.Printf("[eureka] provider created: server=%s app=%s", cfg.ServerURL, cfg.AppName)
 
+	ctx, cancel := context.WithCancel(context.Background())
+
 	p := &Provider{
 		cfg:           cfg,
 		httpClient:    &http.Client{Timeout: 10 * time.Second},
 		cache:         make(map[string][]*discovery.ServiceInstance),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
+		ctx:           ctx,
+		cancel:        cancel,
 	}
 
 	// Start cache refresh loop
@@ -91,14 +99,17 @@ func (p *Provider) Register(instance *discovery.ServiceInstance) error {
 		instance.Status = discovery.StatusUp
 	}
 
-	body := p.buildRegistrationXML(instance)
+	body, err := json.Marshal(p.buildRegistrationJSON(instance))
+	if err != nil {
+		return fmt.Errorf("eureka: marshal instance: %w", err)
+	}
 	url := fmt.Sprintf("%s/apps/%s", p.cfg.ServerURL, instance.Name)
 
-	req, err := http.NewRequest("POST", url, strings.NewReader(body))
+	req, err := http.NewRequest("POST", url, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("eureka: create register request: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/xml")
+	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -115,10 +126,8 @@ func (p *Provider) Register(instance *discovery.ServiceInstance) error {
 	p.registrations[instanceKey(instance)] = instance
 	p.mu.Unlock()
 
-	// Start heartbeat goroutine if TTL is set
-	if instance.TTL > 0 {
-		go p.heartbeatLoop(instance)
-	}
+	// Always start heartbeat goroutine
+	go p.heartbeatLoop(instance)
 
 	log.Printf("[eureka] registered %s/%s", instance.Name, instance.ID)
 	return nil
@@ -167,9 +176,11 @@ func (p *Provider) Discover(serviceName string) ([]*discovery.ServiceInstance, e
 		if err != nil {
 			return nil, err
 		}
-		p.mu.Lock()
-		p.cache[serviceName] = instances
-		p.mu.Unlock()
+		if len(instances) > 0 {
+			p.mu.Lock()
+			p.cache[serviceName] = instances
+			p.mu.Unlock()
+		}
 		return instances, nil
 	}
 
@@ -187,12 +198,34 @@ func (p *Provider) Watch(serviceName string) (<-chan []*discovery.ServiceInstanc
 	return ch, nil
 }
 
+// Close shuts down the provider, stops background goroutines,
+// closes all watcher channels, and releases all resources.
+func (p *Provider) Close() {
+	p.cancel()
+
+	p.watchersMu.Lock()
+	for _, chs := range p.watchers {
+		for _, ch := range chs {
+			close(ch)
+		}
+	}
+	p.watchers = nil
+	p.watchersMu.Unlock()
+
+	log.Println("[eureka] provider closed")
+}
+
 // refreshLoop periodically fetches all watched services and updates caches/watchers.
 func (p *Provider) refreshLoop() {
 	ticker := time.NewTicker(p.cfg.CacheRefreshInterval)
 	defer ticker.Stop()
 
-	for range ticker.C {
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-ticker.C:
+		}
 		p.watchersMu.Lock()
 		// Collect all unique service names being watched
 		names := make(map[string]bool)
@@ -230,10 +263,20 @@ func (p *Provider) refreshLoop() {
 
 // heartbeatLoop sends periodic heartbeats to Eureka.
 func (p *Provider) heartbeatLoop(instance *discovery.ServiceInstance) {
-	ticker := time.NewTicker(instance.TTL / 2)
+	interval := instance.TTL / 2
+	if interval <= 0 {
+		interval = p.cfg.HeartbeatInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	for range ticker.C {
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
 		p.mu.RLock()
 		_, exists := p.registrations[instanceKey(instance)]
 		p.mu.RUnlock()
@@ -251,7 +294,6 @@ func (p *Provider) heartbeatLoop(instance *discovery.ServiceInstance) {
 		resp.Body.Close()
 
 		if resp.StatusCode == http.StatusNotFound {
-			// Instance not found, re-register
 			log.Printf("[eureka] heartbeat %s/%s returned 404, re-registering", instance.Name, instance.ID)
 			if err := p.Register(instance); err != nil {
 				log.Printf("[eureka] re-register %s/%s failed: %v", instance.Name, instance.ID, err)
@@ -294,7 +336,7 @@ func (p *Provider) fetchInstances(serviceName string) ([]*discovery.ServiceInsta
 				IPAddr     string `json:"ipAddr"`
 				Port       struct {
 					Value int  `json:"$"`
-					Label string `json:"@enabled"`
+					Label bool `json:"@enabled"`
 				} `json:"port"`
 				Status     string            `json:"status"`
 				Metadata   map[string]string `json:"metadata"`
@@ -328,52 +370,30 @@ func (p *Provider) fetchInstances(serviceName string) ([]*discovery.ServiceInsta
 	return instances, nil
 }
 
-// buildRegistrationXML builds the Eureka registration XML body.
-func (p *Provider) buildRegistrationXML(instance *discovery.ServiceInstance) string {
-	type port struct {
-		XMLName xml.Name `xml:"port"`
-		Value   int      `xml:",chardata"`
-		Enabled string   `xml:"enabled,attr"`
-	}
-
-	type dataCenterInfo struct {
-		XMLName xml.Name `xml:"dataCenterInfo"`
-		Class   string   `xml:"class,attr"`
-		Name    string   `xml:"name"`
-	}
-
-	type instanceXML struct {
-		XMLName      xml.Name       `xml:"instance"`
-		InstanceID   string         `xml:"instanceId"`
-		HostName     string         `xml:"hostName"`
-		App          string         `xml:"app"`
-		IPAddr       string         `xml:"ipAddr"`
-		Port         port           `xml:"port"`
-		SecurePort   port           `xml:"securePort"`
-		Status       string         `xml:"status"`
-		DataCenter   dataCenterInfo `xml:"dataCenterInfo"`
-	}
-
-	i := instanceXML{
+// buildRegistrationJSON builds the Eureka registration JSON body.
+func (p *Provider) buildRegistrationJSON(instance *discovery.ServiceInstance) interface{} {
+	return struct {
+		InstanceID string `json:"instanceId"`
+		HostName   string `json:"hostName"`
+		App        string `json:"app"`
+		IPAddr     string `json:"ipAddr"`
+		Port       struct {
+			Value   int  `json:"$"`
+			Enabled bool `json:"@enabled"`
+		} `json:"port"`
+		Status string `json:"status"`
+	}{
 		InstanceID: instance.ID,
 		HostName:   instance.IP,
 		App:        instance.Name,
 		IPAddr:     instance.IP,
-		Port:       port{Value: instance.Port, Enabled: "true"},
-		SecurePort: port{Value: 0, Enabled: "false"},
-		Status:     instance.Status,
-		DataCenter: dataCenterInfo{
-			Class: "com.netflix.appinfo.InstanceInfo$DefaultDataCenterInfo",
-			Name:  "MyOwn",
-		},
+		Port: struct {
+			Value   int  `json:"$"`
+			Enabled bool `json:"@enabled"`
+		}{Value: instance.Port, Enabled: true},
+		Status: instance.Status,
 	}
-
-	b, _ := xml.MarshalIndent(i, "", "  ")
-	return string(b)
 }
-
-// heartbeatLoopContinue is unused — the main heartbeatLoop is above (go vet will flag if we keep this).
-// Kept for clarity: the heartbeat loop already handles re-registration.
 
 // instanceKey returns a unique key for an instance.
 func instanceKey(instance *discovery.ServiceInstance) string {

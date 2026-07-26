@@ -1,4 +1,4 @@
-// Package nacos provides a Discovery implementation for Alibaba Nacos.
+// Package nacos provides a Discovery implementation for Alibaba Nacos 3.x.
 //
 // Usage:
 //
@@ -10,6 +10,7 @@
 package nacos
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -41,7 +42,7 @@ type Config struct {
 	CacheRefreshInterval time.Duration
 }
 
-// Provider implements discovery.Discovery for Nacos.
+// Provider implements discovery.Discovery for Nacos 3.x.
 type Provider struct {
 	cfg        Config
 	httpClient *http.Client
@@ -52,6 +53,9 @@ type Provider struct {
 
 	watchers   map[string][]chan []*discovery.ServiceInstance
 	watchersMu sync.Mutex
+
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // New creates a new Nacos Provider.
@@ -72,12 +76,16 @@ func New(cfg Config) *Provider {
 	log.Printf("[nacos] provider created: server=%s ns=%s group=%s",
 		cfg.ServerAddr, cfg.Namespace, cfg.Group)
 
+	ctx, cancel := context.WithCancel(context.Background())
+
 	p := &Provider{
 		cfg:           cfg,
 		httpClient:    &http.Client{Timeout: 10 * time.Second},
 		cache:         make(map[string][]*discovery.ServiceInstance),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
+		ctx:           ctx,
+		cancel:        cancel,
 	}
 
 	go p.refreshLoop()
@@ -88,52 +96,37 @@ func New(cfg Config) *Provider {
 // Name returns the provider name.
 func (p *Provider) Name() string { return "nacos" }
 
-// Register registers a service instance with Nacos.
+// Register registers a service instance with Nacos 3.x via POST /nacos/v3/client/ns/instance.
 func (p *Provider) Register(instance *discovery.ServiceInstance) error {
 	if instance.Status == "" {
 		instance.Status = discovery.StatusUp
 	}
 
-	params := url.Values{}
-	params.Set("ip", instance.IP)
-	params.Set("port", fmt.Sprintf("%d", instance.Port))
-	params.Set("serviceName", instance.Name)
-	params.Set("namespaceId", p.cfg.Namespace)
-	params.Set("groupName", p.cfg.Group)
-	params.Set("healthy", "true")
-	params.Set("enable", "true")
-	if instance.Metadata != nil {
-		metaBytes, _ := json.Marshal(instance.Metadata)
-		params.Set("metadata", string(metaBytes))
-	}
+	form := p.buildInstanceForm(instance)
+	registerURL := fmt.Sprintf("http://%s/nacos/v3/client/ns/instance", p.cfg.ServerAddr)
 
-	registerURL := fmt.Sprintf("http://%s/nacos/v1/ns/instance?%s", p.cfg.ServerAddr, params.Encode())
-
-	resp, err := p.httpClient.Post(registerURL, "application/x-www-form-urlencoded", nil)
+	resp, err := p.httpClient.Post(registerURL, "application/x-www-form-urlencoded", strings.NewReader(form.Encode()))
 	if err != nil {
 		return fmt.Errorf("nacos: register %s: %w", instance.Name, err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("nacos: register returned %d: %s", resp.StatusCode, string(bodyBytes))
+	if err := p.checkAPIResponse(resp, "register"); err != nil {
+		return fmt.Errorf("nacos: register %s: %w", instance.Name, err)
 	}
 
 	p.mu.Lock()
 	p.registrations[instanceKey(instance)] = instance
 	p.mu.Unlock()
 
-	// Start heartbeat goroutine if TTL is set
-	if instance.TTL > 0 {
-		go p.heartbeatLoop(instance)
-	}
+	// Always start heartbeat goroutine
+	go p.heartbeatLoop(instance)
 
 	log.Printf("[nacos] registered %s/%s", instance.Name, instance.ID)
 	return nil
 }
 
-// Deregister removes a service instance from Nacos.
+// Deregister removes a service instance from Nacos 3.x via DELETE /nacos/v3/client/ns/instance.
 func (p *Provider) Deregister(instance *discovery.ServiceInstance) error {
 	key := instanceKey(instance)
 
@@ -148,7 +141,7 @@ func (p *Provider) Deregister(instance *discovery.ServiceInstance) error {
 	params.Set("namespaceId", p.cfg.Namespace)
 	params.Set("groupName", p.cfg.Group)
 
-	deregisterURL := fmt.Sprintf("http://%s/nacos/v1/ns/instance?%s", p.cfg.ServerAddr, params.Encode())
+	deregisterURL := fmt.Sprintf("http://%s/nacos/v3/client/ns/instance?%s", p.cfg.ServerAddr, params.Encode())
 
 	req, err := http.NewRequest("DELETE", deregisterURL, nil)
 	if err != nil {
@@ -161,9 +154,8 @@ func (p *Provider) Deregister(instance *discovery.ServiceInstance) error {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("nacos: deregister returned %d: %s", resp.StatusCode, string(bodyBytes))
+	if err := p.checkAPIResponse(resp, "deregister"); err != nil {
+		return fmt.Errorf("nacos: deregister %s/%s: %w", instance.Name, instance.ID, err)
 	}
 
 	log.Printf("[nacos] deregistered %s/%s", instance.Name, instance.ID)
@@ -181,9 +173,12 @@ func (p *Provider) Discover(serviceName string) ([]*discovery.ServiceInstance, e
 		if err != nil {
 			return nil, err
 		}
-		p.mu.Lock()
-		p.cache[serviceName] = instances
-		p.mu.Unlock()
+		// Only cache non-empty results so retries can re-fetch
+		if len(instances) > 0 {
+			p.mu.Lock()
+			p.cache[serviceName] = instances
+			p.mu.Unlock()
+		}
 		return instances, nil
 	}
 
@@ -201,12 +196,34 @@ func (p *Provider) Watch(serviceName string) (<-chan []*discovery.ServiceInstanc
 	return ch, nil
 }
 
+// Close shuts down the provider, stops background goroutines,
+// closes all watcher channels, and releases all resources.
+func (p *Provider) Close() {
+	p.cancel()
+
+	p.watchersMu.Lock()
+	for _, chs := range p.watchers {
+		for _, ch := range chs {
+			close(ch)
+		}
+	}
+	p.watchers = nil
+	p.watchersMu.Unlock()
+
+	log.Println("[nacos] provider closed")
+}
+
 // refreshLoop periodically fetches all watched services and updates caches/watchers.
 func (p *Provider) refreshLoop() {
 	ticker := time.NewTicker(p.cfg.CacheRefreshInterval)
 	defer ticker.Stop()
 
-	for range ticker.C {
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-ticker.C:
+		}
 		p.watchersMu.Lock()
 		names := make(map[string]bool)
 		for name := range p.watchers {
@@ -240,24 +257,24 @@ func (p *Provider) refreshLoop() {
 	}
 }
 
-// heartbeatLoop sends periodic heartbeats to Nacos.
+// heartbeatLoop sends periodic heartbeats to Nacos 3.x via POST with heartBeat=true.
 func (p *Provider) heartbeatLoop(instance *discovery.ServiceInstance) {
 	interval := instance.TTL / 2
-	if interval < p.cfg.HeartbeatInterval {
+	if interval <= 0 {
 		interval = p.cfg.HeartbeatInterval
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	params := url.Values{}
-	params.Set("ip", instance.IP)
-	params.Set("port", fmt.Sprintf("%d", instance.Port))
-	params.Set("serviceName", instance.Name)
-	params.Set("namespaceId", p.cfg.Namespace)
-	params.Set("groupName", p.cfg.Group)
-	hbURL := fmt.Sprintf("http://%s/nacos/v1/ns/instance/beat?%s", p.cfg.ServerAddr, params.Encode())
+	hbURL := fmt.Sprintf("http://%s/nacos/v3/client/ns/instance", p.cfg.ServerAddr)
 
-	for range ticker.C {
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
 		p.mu.RLock()
 		_, exists := p.registrations[instanceKey(instance)]
 		p.mu.RUnlock()
@@ -265,26 +282,38 @@ func (p *Provider) heartbeatLoop(instance *discovery.ServiceInstance) {
 			return
 		}
 
-		req, _ := http.NewRequest("PUT", hbURL, strings.NewReader(`{"beat":"{}"}`))
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := p.httpClient.Do(req)
+		form := p.buildInstanceForm(instance)
+		form.Set("heartBeat", "true")
+
+		resp, err := p.httpClient.Post(hbURL, "application/x-www-form-urlencoded", strings.NewReader(form.Encode()))
 		if err != nil {
 			log.Printf("[nacos] heartbeat %s/%s failed: %v", instance.Name, instance.ID, err)
 			continue
 		}
+		bodyBytes, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
+
+		// Check if instance expired (error code 21003)
+		if resp.StatusCode == http.StatusOK {
+			var apiResp apiResponse
+			if json.Unmarshal(bodyBytes, &apiResp) == nil && apiResp.Code == 21003 {
+				log.Printf("[nacos] heartbeat %s/%s returned 21003 (expired), re-registering", instance.Name, instance.ID)
+				if err := p.Register(instance); err != nil {
+					log.Printf("[nacos] re-register %s/%s failed: %v", instance.Name, instance.ID, err)
+				}
+			}
+		}
 	}
 }
 
-// fetchInstances queries Nacos for the current instance list of a service.
+// fetchInstances queries Nacos 3.x for the current instance list via GET /nacos/v3/client/ns/instance/list.
 func (p *Provider) fetchInstances(serviceName string) ([]*discovery.ServiceInstance, error) {
 	params := url.Values{}
 	params.Set("serviceName", serviceName)
 	params.Set("namespaceId", p.cfg.Namespace)
 	params.Set("groupName", p.cfg.Group)
-	params.Set("healthyOnly", "true")
 
-	listURL := fmt.Sprintf("http://%s/nacos/v1/ns/instance/list?%s", p.cfg.ServerAddr, params.Encode())
+	listURL := fmt.Sprintf("http://%s/nacos/v3/client/ns/instance/list?%s", p.cfg.ServerAddr, params.Encode())
 
 	resp, err := p.httpClient.Get(listURL)
 	if err != nil {
@@ -297,22 +326,33 @@ func (p *Provider) fetchInstances(serviceName string) ([]*discovery.ServiceInsta
 		return nil, fmt.Errorf("nacos: fetch %s returned %d: %s", serviceName, resp.StatusCode, string(bodyBytes))
 	}
 
-	var result struct {
-		Hosts []struct {
-			IP       string  `json:"ip"`
-			Port     int     `json:"port"`
-			Healthy  bool    `json:"healthy"`
-			Weight   float64 `json:"weight"`
-			Metadata map[string]string `json:"metadata"`
-		} `json:"hosts"`
+	// Nacos 3.x response: {"code":0,"message":"success","data":[...]}
+	var apiResp struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    json.RawMessage `json:"data"`
 	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
 		return nil, fmt.Errorf("nacos: decode response: %w", err)
 	}
 
-	instances := make([]*discovery.ServiceInstance, 0, len(result.Hosts))
-	for _, host := range result.Hosts {
+	if apiResp.Code != 0 {
+		return nil, fmt.Errorf("nacos: fetch %s returned code=%d: %s", serviceName, apiResp.Code, apiResp.Message)
+	}
+
+	var hosts []struct {
+		IP       string            `json:"ip"`
+		Port     int               `json:"port"`
+		Healthy  bool              `json:"healthy"`
+		Weight   float64           `json:"weight"`
+		Metadata map[string]string `json:"metadata"`
+	}
+	if err := json.Unmarshal(apiResp.Data, &hosts); err != nil {
+		return nil, fmt.Errorf("nacos: decode instances: %w", err)
+	}
+
+	instances := make([]*discovery.ServiceInstance, 0, len(hosts))
+	for _, host := range hosts {
 		if !host.Healthy {
 			continue
 		}
@@ -331,6 +371,52 @@ func (p *Provider) fetchInstances(serviceName string) ([]*discovery.ServiceInsta
 	}
 
 	return instances, nil
+}
+
+// buildInstanceForm builds the URL-encoded form body for register/heartbeat requests.
+func (p *Provider) buildInstanceForm(instance *discovery.ServiceInstance) url.Values {
+	form := url.Values{}
+	form.Set("ip", instance.IP)
+	form.Set("port", fmt.Sprintf("%d", instance.Port))
+	form.Set("serviceName", instance.Name)
+	form.Set("namespaceId", p.cfg.Namespace)
+	form.Set("groupName", p.cfg.Group)
+	form.Set("healthy", "true")
+	form.Set("enabled", "true")
+	if instance.Metadata != nil {
+		metaBytes, _ := json.Marshal(instance.Metadata)
+		form.Set("metadata", string(metaBytes))
+	}
+	return form
+}
+
+// apiResponse is the common Nacos 3.x API response envelope.
+type apiResponse struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    string `json:"data"`
+}
+
+// checkAPIResponse reads the response body and checks for Nacos API-level errors.
+func (p *Provider) checkAPIResponse(resp *http.Response, action string) error {
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("read response: %w", err)
+	}
+
+	if resp.StatusCode == http.StatusOK {
+		var apiResp apiResponse
+		if err := json.Unmarshal(bodyBytes, &apiResp); err != nil {
+			// If we can't parse as JSON envelope but status is 200, accept it
+			return nil
+		}
+		if apiResp.Code != 0 {
+			return fmt.Errorf("%s returned code=%d: %s", action, apiResp.Code, apiResp.Message)
+		}
+		return nil
+	}
+
+	return fmt.Errorf("%s returned HTTP %d: %s", action, resp.StatusCode, string(bodyBytes))
 }
 
 // instanceKey returns a unique key for an instance.
