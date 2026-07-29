@@ -35,6 +35,12 @@ type Config struct {
 	// Group is the service group. Default "DEFAULT_GROUP".
 	Group string
 
+	// Username for Nacos auth. Required when auth is enabled.
+	Username string
+
+	// Password for Nacos auth. Required when auth is enabled.
+	Password string
+
 	// HeartbeatInterval is the interval between heartbeats. Default 5s.
 	HeartbeatInterval time.Duration
 
@@ -44,9 +50,10 @@ type Config struct {
 
 // Provider implements discovery.Discovery for Nacos 3.x.
 type Provider struct {
-	cfg        Config
-	httpClient *http.Client
-	mu         sync.RWMutex
+	cfg         Config
+	httpClient  *http.Client
+	accessToken string
+	mu          sync.RWMutex
 
 	cache         map[string][]*discovery.ServiceInstance
 	registrations map[string]*discovery.ServiceInstance
@@ -88,6 +95,17 @@ func New(cfg Config) *Provider {
 		cancel:        cancel,
 	}
 
+	// Login if credentials provided
+	if cfg.Username != "" && cfg.Password != "" {
+		token, err := p.login(cfg.Username, cfg.Password)
+		if err != nil {
+			log.Printf("[nacos] login failed: %v", err)
+		} else {
+			p.accessToken = token
+			log.Printf("[nacos] login succeeded")
+		}
+	}
+
 	go p.refreshLoop()
 
 	return p
@@ -95,6 +113,46 @@ func New(cfg Config) *Provider {
 
 // Name returns the provider name.
 func (p *Provider) Name() string { return "nacos" }
+
+// login authenticates with Nacos and returns an access token.
+func (p *Provider) login(username, password string) (string, error) {
+	loginURL := fmt.Sprintf("http://%s/nacos/v3/auth/user/login", p.cfg.ServerAddr)
+
+	form := url.Values{}
+	form.Set("username", username)
+	form.Set("password", password)
+
+	resp, err := p.httpClient.Post(loginURL, "application/x-www-form-urlencoded", strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", fmt.Errorf("login request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+
+	var loginResp struct {
+		AccessToken  string `json:"accessToken"`
+		TokenTtl     int    `json:"tokenTtl"`
+		GlobalAdmin  bool   `json:"globalAdmin"`
+		Username     string `json:"username"`
+	}
+	if err := json.Unmarshal(body, &loginResp); err != nil {
+		return "", fmt.Errorf("decode login response: %w", err)
+	}
+	if loginResp.AccessToken == "" {
+		return "", fmt.Errorf("login failed: no accessToken in response: %s", string(body))
+	}
+	return loginResp.AccessToken, nil
+}
+
+// setAuthHeader adds the accessToken query parameter to the request URL.
+func (p *Provider) setAuthHeader(req *http.Request) {
+	if p.accessToken != "" {
+		q := req.URL.Query()
+		q.Set("accessToken", p.accessToken)
+		req.URL.RawQuery = q.Encode()
+	}
+}
 
 // Register registers a service instance with Nacos 3.x via POST /nacos/v3/client/ns/instance.
 func (p *Provider) Register(instance *discovery.ServiceInstance) error {
@@ -105,7 +163,14 @@ func (p *Provider) Register(instance *discovery.ServiceInstance) error {
 	form := p.buildInstanceForm(instance)
 	registerURL := fmt.Sprintf("http://%s/nacos/v3/client/ns/instance", p.cfg.ServerAddr)
 
-	resp, err := p.httpClient.Post(registerURL, "application/x-www-form-urlencoded", strings.NewReader(form.Encode()))
+	req, err := http.NewRequest("POST", registerURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return fmt.Errorf("nacos: create register request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	p.setAuthHeader(req)
+
+	resp, err := p.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("nacos: register %s: %w", instance.Name, err)
 	}
@@ -147,6 +212,7 @@ func (p *Provider) Deregister(instance *discovery.ServiceInstance) error {
 	if err != nil {
 		return fmt.Errorf("nacos: create deregister request: %w", err)
 	}
+	p.setAuthHeader(req)
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -285,7 +351,15 @@ func (p *Provider) heartbeatLoop(instance *discovery.ServiceInstance) {
 		form := p.buildInstanceForm(instance)
 		form.Set("heartBeat", "true")
 
-		resp, err := p.httpClient.Post(hbURL, "application/x-www-form-urlencoded", strings.NewReader(form.Encode()))
+		req, err := http.NewRequest("POST", hbURL, strings.NewReader(form.Encode()))
+		if err != nil {
+			log.Printf("[nacos] create heartbeat request: %v", err)
+			continue
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		p.setAuthHeader(req)
+
+		resp, err := p.httpClient.Do(req)
 		if err != nil {
 			log.Printf("[nacos] heartbeat %s/%s failed: %v", instance.Name, instance.ID, err)
 			continue
@@ -315,7 +389,13 @@ func (p *Provider) fetchInstances(serviceName string) ([]*discovery.ServiceInsta
 
 	listURL := fmt.Sprintf("http://%s/nacos/v3/client/ns/instance/list?%s", p.cfg.ServerAddr, params.Encode())
 
-	resp, err := p.httpClient.Get(listURL)
+	req, err := http.NewRequest("GET", listURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("nacos: create fetch request: %w", err)
+	}
+	p.setAuthHeader(req)
+
+	resp, err := p.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("nacos: fetch %s: %w", serviceName, err)
 	}

@@ -8,7 +8,7 @@ import (
 	"github.com/bufgot/discovery"
 )
 
-const etcdEndpoint = "localhost:2379"
+const etcdEndpoint = "192.168.1.2:2479"
 
 func newProvider(t *testing.T) *Provider {
 	t.Helper()

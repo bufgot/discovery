@@ -11,7 +11,9 @@ import (
 
 func TestNacos_RegisterDiscover(t *testing.T) {
 	p := New(Config{
-		ServerAddr:          "127.0.0.1:8848",
+		ServerAddr:          "192.168.1.2:2848",
+		Username:            "nacos",
+		Password:            "nacos",
 		Namespace:           "public",
 		Group:               "DEFAULT_GROUP",
 		HeartbeatInterval:   5 * time.Second,
@@ -46,7 +48,9 @@ func TestNacos_RegisterDiscover(t *testing.T) {
 
 func TestNacos_Deregister(t *testing.T) {
 	p := New(Config{
-		ServerAddr: "127.0.0.1:8848",
+		ServerAddr: "192.168.1.2:2848",
+		Username:   "nacos",
+		Password:   "nacos",
 		Namespace:  "public",
 		Group:      "DEFAULT_GROUP",
 	})
@@ -80,7 +84,9 @@ func TestNacos_Deregister(t *testing.T) {
 
 func TestNacos_MultipleInstances(t *testing.T) {
 	p := New(Config{
-		ServerAddr:          "127.0.0.1:8848",
+		ServerAddr:          "192.168.1.2:2848",
+		Username:            "nacos",
+		Password:            "nacos",
 		Namespace:           "public",
 		Group:               "DEFAULT_GROUP",
 		CacheRefreshInterval: 1 * time.Second,
@@ -112,7 +118,9 @@ func TestNacos_MultipleInstances(t *testing.T) {
 
 func TestNacos_Watch(t *testing.T) {
 	p := New(Config{
-		ServerAddr:          "127.0.0.1:8848",
+		ServerAddr:          "192.168.1.2:2848",
+		Username:            "nacos",
+		Password:            "nacos",
 		Namespace:           "public",
 		Group:               "DEFAULT_GROUP",
 		CacheRefreshInterval: 1 * time.Second,
@@ -146,7 +154,9 @@ func TestNacos_Watch(t *testing.T) {
 
 func TestNacos_Heartbeat(t *testing.T) {
 	p := New(Config{
-		ServerAddr:        "127.0.0.1:8848",
+		ServerAddr:        "192.168.1.2:2848",
+		Username:          "nacos",
+		Password:          "nacos",
 		Namespace:         "public",
 		Group:             "DEFAULT_GROUP",
 		HeartbeatInterval: 2 * time.Second,
@@ -181,7 +191,9 @@ func TestNacos_Heartbeat(t *testing.T) {
 
 func TestNacos_CloseStopsGoroutines(t *testing.T) {
 	p := New(Config{
-		ServerAddr:        "127.0.0.1:8848",
+		ServerAddr:        "192.168.1.2:2848",
+		Username:          "nacos",
+		Password:          "nacos",
 		Namespace:         "public",
 		Group:             "DEFAULT_GROUP",
 		HeartbeatInterval: 500 * time.Millisecond,
@@ -221,7 +233,9 @@ func TestNacos_CloseStopsGoroutines(t *testing.T) {
 
 func TestNacos_ConcurrentRegister(t *testing.T) {
 	p := New(Config{
-		ServerAddr: "127.0.0.1:8848",
+		ServerAddr: "192.168.1.2:2848",
+		Username:   "nacos",
+		Password:   "nacos",
 		Namespace:  "public",
 		Group:      "DEFAULT_GROUP",
 	})
