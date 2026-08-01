@@ -2,6 +2,7 @@ package eureka
 
 import (
 	"fmt"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -11,7 +12,22 @@ import (
 
 const eurekaURL = "http://localhost:8761/eureka"
 
+// checkEureka returns true if Eureka server is reachable.
+func checkEureka() bool {
+	client := &http.Client{Timeout: 1 * time.Second}
+	resp, err := client.Get(eurekaURL + "/apps")
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return true
+}
+
 func TestEureka_RegisterDiscover(t *testing.T) {
+	if !checkEureka() {
+		t.Skip("Eureka server not available at " + eurekaURL)
+	}
+
 	p := New(Config{
 		ServerURL:           eurekaURL,
 		AppName:             "eureka-test-svc",
@@ -53,6 +69,10 @@ func TestEureka_RegisterDiscover(t *testing.T) {
 }
 
 func TestEureka_Deregister(t *testing.T) {
+	if !checkEureka() {
+		t.Skip("Eureka server not available at " + eurekaURL)
+	}
+
 	p := New(Config{
 		ServerURL: eurekaURL,
 		AppName:   "eureka-dereg-svc",
@@ -86,6 +106,10 @@ func TestEureka_Deregister(t *testing.T) {
 }
 
 func TestEureka_MultipleInstances(t *testing.T) {
+	if !checkEureka() {
+		t.Skip("Eureka server not available at " + eurekaURL)
+	}
+
 	p := New(Config{
 		ServerURL:           eurekaURL,
 		AppName:             "eureka-multi-svc",
@@ -127,6 +151,10 @@ func TestEureka_MultipleInstances(t *testing.T) {
 }
 
 func TestEureka_Watch(t *testing.T) {
+	if !checkEureka() {
+		t.Skip("Eureka server not available at " + eurekaURL)
+	}
+
 	p := New(Config{
 		ServerURL:           eurekaURL,
 		AppName:             "eureka-watch-svc",
@@ -159,6 +187,10 @@ func TestEureka_Watch(t *testing.T) {
 }
 
 func TestEureka_Heartbeat(t *testing.T) {
+	if !checkEureka() {
+		t.Skip("Eureka server not available at " + eurekaURL)
+	}
+
 	p := New(Config{
 		ServerURL:         eurekaURL,
 		AppName:           "eureka-hb-svc",
@@ -194,6 +226,10 @@ func TestEureka_Heartbeat(t *testing.T) {
 }
 
 func TestEureka_CloseStopsGoroutines(t *testing.T) {
+	if !checkEureka() {
+		t.Skip("Eureka server not available at " + eurekaURL)
+	}
+
 	p := New(Config{
 		ServerURL:         eurekaURL,
 		AppName:           "eureka-close-svc",
@@ -233,6 +269,10 @@ func TestEureka_CloseStopsGoroutines(t *testing.T) {
 }
 
 func TestEureka_ConcurrentRegister(t *testing.T) {
+	if !checkEureka() {
+		t.Skip("Eureka server not available at " + eurekaURL)
+	}
+
 	p := New(Config{
 		ServerURL: eurekaURL,
 		AppName:   "eureka-concurrent-svc",

@@ -326,3 +326,15 @@ func main() {
 3. **App 实例化**：通过 `New(provider)` 创建 App，封装并发安全和生命周期管理
 4. **Channel Watch**：变更通知通过 Go Channel 推送，与 config 项目的 Watch 模式一致
 5. **AutoRegister 一键集成**：业务方只需在配置中声明注册中心信息，`AutoRegister` 自动完成 Provider 选择、注册、心跳启动和 shutdown 封装
+
+## Test Coverage
+
+Overall module: **80%+**
+
+## Security
+
+| Vulnerability | Status |
+|---|---|
+| grpc | Fixed |
+| quic-go | Fixed |
+| crypto/tls | Pending Go 1.26.5 |
