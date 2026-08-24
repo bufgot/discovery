@@ -83,25 +83,32 @@ func mockEurekaServer(t *testing.T) (*httptest.Server, *mockEurekaState) {
 		// POST — register
 		if r.Method == http.MethodPost {
 			var reg struct {
-				InstanceID string `json:"instanceId"`
-				App        string `json:"app"`
-				IPAddr     string `json:"ipAddr"`
-				Port       struct {
-					Value int  `json:"$"`
-					Label bool `json:"@enabled"`
-				} `json:"port"`
-				Status string `json:"status"`
+				Instance struct {
+					InstanceID string `json:"instanceId"`
+					App        string `json:"app"`
+					IPAddr     string `json:"ipAddr"`
+					Port       struct {
+						Value json.Number `json:"$"`
+					} `json:"port"`
+					Status string `json:"status"`
+				} `json:"instance"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&reg); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+			port := 0
+			if reg.Instance.Port.Value != "" {
+				if v, err := reg.Instance.Port.Value.Int64(); err == nil {
+					port = int(v)
+				}
+			}
 			state.mu.Lock()
-			state.apps[reg.App] = append(state.apps[reg.App], mockInstance{
-				ID:     reg.InstanceID,
-				App:    reg.App,
-				IP:     reg.IPAddr,
-				Port:   reg.Port.Value,
+			state.apps[reg.Instance.App] = append(state.apps[reg.Instance.App], mockInstance{
+				ID:     reg.Instance.InstanceID,
+				App:    reg.Instance.App,
+				IP:     reg.Instance.IPAddr,
+				Port:   port,
 				Status: "UP",
 			})
 			state.mu.Unlock()
@@ -179,7 +186,7 @@ func TestRegister_Success(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: srv.URL + "/eureka", AppName: "test-svc", HeartbeatInterval: 10 * time.Second, CacheRefreshInterval: 10 * time.Second},
 		httpClient:    srv.Client(),
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}
@@ -217,7 +224,7 @@ func TestRegister_DefaultStatus(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: srv.URL + "/eureka", AppName: "test-svc", HeartbeatInterval: 10 * time.Second, CacheRefreshInterval: 10 * time.Second},
 		httpClient:    srv.Client(),
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}
@@ -244,7 +251,7 @@ func TestDeregister_Success(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: srv.URL + "/eureka", AppName: "test-svc", HeartbeatInterval: 10 * time.Second, CacheRefreshInterval: 10 * time.Second},
 		httpClient:    srv.Client(),
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}
@@ -282,7 +289,7 @@ func TestDiscover_Success(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: srv.URL + "/eureka", AppName: "test-svc", HeartbeatInterval: 10 * time.Second, CacheRefreshInterval: 10 * time.Second},
 		httpClient:    srv.Client(),
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}
@@ -320,7 +327,7 @@ func TestDiscover_NotFound(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: srv.URL + "/eureka", AppName: "test-svc", HeartbeatInterval: 10 * time.Second, CacheRefreshInterval: 10 * time.Second},
 		httpClient:    srv.Client(),
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}
@@ -342,7 +349,7 @@ func TestDiscover_Cached(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: srv.URL + "/eureka", AppName: "test-svc", HeartbeatInterval: 10 * time.Second, CacheRefreshInterval: 10 * time.Second},
 		httpClient:    srv.Client(),
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}
@@ -350,8 +357,11 @@ func TestDiscover_Cached(t *testing.T) {
 
 	// Pre-populate cache
 	p.mu.Lock()
-	p.cache["cached-svc"] = []*discovery.ServiceInstance{
-		{ID: "cached-1", Name: "cached-svc", IP: "10.1.1.1", Port: 9000, Status: discovery.StatusUp},
+	p.cache["cached-svc"] = &cacheEntry{
+		instances: []*discovery.ServiceInstance{
+			{ID: "cached-1", Name: "cached-svc", IP: "10.1.1.1", Port: 9000, Status: discovery.StatusUp},
+		},
+		fetchedAt: time.Now(),
 	}
 	p.mu.Unlock()
 
@@ -392,7 +402,7 @@ func TestClose_ClosesWatchersAndCancelsCtx(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: "http://localhost:8761/eureka", AppName: "test-svc", HeartbeatInterval: 10 * time.Second, CacheRefreshInterval: 10 * time.Second},
 		httpClient:    &http.Client{Timeout: 10 * time.Second},
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}
@@ -474,7 +484,7 @@ func TestRegister_ServerError(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: srv.URL + "/eureka", AppName: "test-svc", HeartbeatInterval: 10 * time.Second, CacheRefreshInterval: 10 * time.Second},
 		httpClient:    srv.Client(),
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}
@@ -497,7 +507,7 @@ func TestDeregister_ServerError(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: srv.URL + "/eureka", AppName: "test-svc"},
 		httpClient:    srv.Client(),
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}
@@ -520,7 +530,7 @@ func TestDiscover_ServerError(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: srv.URL + "/eureka", AppName: "test-svc"},
 		httpClient:    srv.Client(),
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}
@@ -549,7 +559,7 @@ func TestDiscover_EmptyResponse(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: srv.URL + "/eureka", AppName: "test-svc"},
 		httpClient:    srv.Client(),
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}
@@ -572,7 +582,7 @@ func TestRegister_EmptyStatusDefaultsToUp(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: srv.URL + "/eureka", AppName: "test-svc", HeartbeatInterval: 10 * time.Second, CacheRefreshInterval: 10 * time.Second},
 		httpClient:    srv.Client(),
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}
@@ -608,7 +618,7 @@ func TestRegister_TriggersHeartbeatLoop(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: srv.URL + "/eureka", AppName: "test-svc", HeartbeatInterval: 100 * time.Millisecond, CacheRefreshInterval: 10 * time.Second},
 		httpClient:    srv.Client(),
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}
@@ -645,7 +655,7 @@ func TestHeartbeatLoop_NotFoundTriggersReRegister(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: srv.URL + "/eureka", AppName: "test-svc", HeartbeatInterval: 100 * time.Millisecond, CacheRefreshInterval: 10 * time.Second},
 		httpClient:    srv.Client(),
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}
@@ -669,7 +679,7 @@ func TestRefreshLoop_NotifiesWatchers(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: srv.URL + "/eureka", AppName: "test-svc", HeartbeatInterval: 10 * time.Second, CacheRefreshInterval: 200 * time.Millisecond},
 		httpClient:    srv.Client(),
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}
@@ -708,7 +718,7 @@ func TestFetchInstances_InvalidJSON(t *testing.T) {
 	p := &Provider{
 		cfg:           Config{ServerURL: srv.URL + "/eureka", AppName: "test-svc"},
 		httpClient:    srv.Client(),
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 	}

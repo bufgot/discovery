@@ -23,14 +23,40 @@ func checkEureka() bool {
 	return true
 }
 
+// containsID reports whether the given instance id is present in the list.
+func containsID(instances []*discovery.ServiceInstance, id string) bool {
+	for _, in := range instances {
+		if in.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// waitFor polls cond until it returns true or the timeout elapses.
+// A real Eureka server serves reads from a read-only cache refreshed every
+// ~30s, so visibility after register/deregister is not immediate.
+func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(2 * time.Second)
+	}
+	t.Fatalf("timeout waiting for %s", desc)
+}
+
 func TestEureka_RegisterDiscover(t *testing.T) {
 	if !checkEureka() {
 		t.Skip("Eureka server not available at " + eurekaURL)
 	}
 
+	app := fmt.Sprintf("eureka-test-svc-%d", time.Now().UnixNano())
 	p := New(Config{
 		ServerURL:           eurekaURL,
-		AppName:             "eureka-test-svc",
+		AppName:             app,
 		HeartbeatInterval:   5 * time.Second,
 		CacheRefreshInterval: 3 * time.Second,
 	})
@@ -38,7 +64,7 @@ func TestEureka_RegisterDiscover(t *testing.T) {
 
 	inst := &discovery.ServiceInstance{
 		ID:     fmt.Sprintf("eureka-test-1-%d", time.Now().UnixNano()),
-		Name:   "eureka-test-svc",
+		Name:   app,
 		IP:     "127.0.0.1",
 		Port:   88080,
 		Status: discovery.StatusUp,
@@ -48,19 +74,11 @@ func TestEureka_RegisterDiscover(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 
-	time.Sleep(500 * time.Millisecond)
-
-	instances, err := p.Discover("eureka-test-svc")
-	if err != nil {
-		t.Fatalf("discover: %v", err)
-	}
-	if len(instances) == 0 {
-		t.Fatal("expected at least 1 instance")
-	}
-	t.Logf("discovered %d instances", len(instances))
-	for _, i := range instances {
-		t.Logf("  %s:%d status=%s", i.IP, i.Port, i.Status)
-	}
+	waitFor(t, 45*time.Second, "instance visible on Eureka", func() bool {
+		instances, err := p.Discover(app)
+		return err == nil && containsID(instances, inst.ID)
+	})
+	t.Log("instance visible on Eureka after register")
 
 	// Cleanup
 	if err := p.Deregister(inst); err != nil {
@@ -73,15 +91,16 @@ func TestEureka_Deregister(t *testing.T) {
 		t.Skip("Eureka server not available at " + eurekaURL)
 	}
 
+	app := fmt.Sprintf("eureka-dereg-svc-%d", time.Now().UnixNano())
 	p := New(Config{
 		ServerURL: eurekaURL,
-		AppName:   "eureka-dereg-svc",
+		AppName:   app,
 	})
 	defer p.Close()
 
 	inst := &discovery.ServiceInstance{
 		ID:     fmt.Sprintf("eureka-dereg-1-%d", time.Now().UnixNano()),
-		Name:   "eureka-dereg-svc",
+		Name:   app,
 		IP:     "127.0.0.1",
 		Port:   98080,
 	}
@@ -94,15 +113,11 @@ func TestEureka_Deregister(t *testing.T) {
 		t.Fatalf("deregister: %v", err)
 	}
 
-	time.Sleep(500 * time.Millisecond)
-
-	instances, err := p.Discover("eureka-dereg-svc")
-	if err != nil {
-		t.Fatalf("discover: %v", err)
-	}
-	if len(instances) != 0 {
-		t.Fatalf("expected 0 instances after deregister, got %d", len(instances))
-	}
+	waitFor(t, 45*time.Second, "instance removed from Eureka", func() bool {
+		instances, err := p.Discover(app)
+		return err == nil && !containsID(instances, inst.ID)
+	})
+	t.Log("instance removed from Eureka after deregister")
 }
 
 func TestEureka_MultipleInstances(t *testing.T) {
@@ -110,9 +125,10 @@ func TestEureka_MultipleInstances(t *testing.T) {
 		t.Skip("Eureka server not available at " + eurekaURL)
 	}
 
+	app := fmt.Sprintf("eureka-multi-svc-%d", time.Now().UnixNano())
 	p := New(Config{
 		ServerURL:           eurekaURL,
-		AppName:             "eureka-multi-svc",
+		AppName:             app,
 		CacheRefreshInterval: 1 * time.Second,
 	})
 	defer p.Close()
@@ -122,7 +138,7 @@ func TestEureka_MultipleInstances(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		inst := &discovery.ServiceInstance{
 			ID:     fmt.Sprintf("multi-%d-%d", i, ts),
-			Name:   "eureka-multi-svc",
+			Name:   app,
 			IP:     "127.0.0.1",
 			Port:   108080 + i,
 			Status: discovery.StatusUp,
@@ -133,16 +149,11 @@ func TestEureka_MultipleInstances(t *testing.T) {
 		instances[i] = inst
 	}
 
-	time.Sleep(500 * time.Millisecond)
-
-	found, err := p.Discover("eureka-multi-svc")
-	if err != nil {
-		t.Fatalf("discover: %v", err)
-	}
-	if len(found) < 3 {
-		t.Fatalf("expected >=3 instances, got %d", len(found))
-	}
-	t.Logf("discovered %d instances", len(found))
+	waitFor(t, 45*time.Second, "3 instances visible on Eureka", func() bool {
+		found, err := p.Discover(app)
+		return err == nil && len(found) >= 3
+	})
+	t.Log("3 instances visible on Eureka")
 
 	// Cleanup all
 	for _, inst := range instances {
@@ -155,21 +166,22 @@ func TestEureka_Watch(t *testing.T) {
 		t.Skip("Eureka server not available at " + eurekaURL)
 	}
 
+	app := fmt.Sprintf("eureka-watch-svc-%d", time.Now().UnixNano())
 	p := New(Config{
 		ServerURL:           eurekaURL,
-		AppName:             "eureka-watch-svc",
+		AppName:             app,
 		CacheRefreshInterval: 1 * time.Second,
 	})
 	defer p.Close()
 
-	ch, err := p.Watch("eureka-watch-svc")
+	ch, err := p.Watch(app)
 	if err != nil {
 		t.Fatalf("watch: %v", err)
 	}
 
 	inst := &discovery.ServiceInstance{
 		ID:     fmt.Sprintf("eureka-watch-1-%d", time.Now().UnixNano()),
-		Name:   "eureka-watch-svc",
+		Name:   app,
 		IP:     "127.0.0.1",
 		Port:   118080,
 	}
@@ -178,12 +190,20 @@ func TestEureka_Watch(t *testing.T) {
 	}
 	defer p.Deregister(inst)
 
-	select {
-	case instances := <-ch:
-		t.Logf("watch got %d instances", len(instances))
-	case <-time.After(10 * time.Second):
-		t.Fatal("watch timeout")
+	// A real Eureka server serves reads from a read-only cache refreshed every
+	// ~30s, so the watcher may only fire after the cache catches up.
+	deadline := time.Now().Add(45 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case instances := <-ch:
+			if len(instances) > 0 {
+				t.Logf("watch got %d instances", len(instances))
+				return
+			}
+		case <-time.After(2 * time.Second):
+		}
 	}
+	t.Fatal("watch timeout")
 }
 
 func TestEureka_Heartbeat(t *testing.T) {
@@ -191,9 +211,10 @@ func TestEureka_Heartbeat(t *testing.T) {
 		t.Skip("Eureka server not available at " + eurekaURL)
 	}
 
+	app := fmt.Sprintf("eureka-hb-svc-%d", time.Now().UnixNano())
 	p := New(Config{
 		ServerURL:         eurekaURL,
-		AppName:           "eureka-hb-svc",
+		AppName:           app,
 		HeartbeatInterval: 2 * time.Second,
 	})
 	defer p.Close()
@@ -201,7 +222,7 @@ func TestEureka_Heartbeat(t *testing.T) {
 	ts := time.Now().UnixNano()
 	inst := &discovery.ServiceInstance{
 		ID:     fmt.Sprintf("hb-1-%d", ts),
-		Name:   "eureka-hb-svc",
+		Name:   app,
 		IP:     "127.0.0.1",
 		Port:   128080,
 		Status: discovery.StatusUp,
@@ -212,17 +233,20 @@ func TestEureka_Heartbeat(t *testing.T) {
 	}
 	defer p.Deregister(inst)
 
-	// Wait for several heartbeat cycles
-	time.Sleep(5 * time.Second)
+	// Wait for the instance to become visible (Eureka read-cache lag).
+	waitFor(t, 45*time.Second, "instance visible", func() bool {
+		instances, err := p.Discover(app)
+		return err == nil && containsID(instances, inst.ID)
+	})
+	t.Log("instance visible after register")
 
-	instances, err := p.Discover("eureka-hb-svc")
-	if err != nil {
-		t.Fatalf("discover: %v", err)
-	}
-	if len(instances) == 0 {
-		t.Fatal("instance disappeared: heartbeat stopped working")
-	}
-	t.Logf("heartbeat verified: instance still alive after %v", 5*time.Second)
+	// Let several heartbeat cycles elapse; the instance must stay alive.
+	time.Sleep(4 * time.Second)
+	waitFor(t, 45*time.Second, "instance alive after heartbeats", func() bool {
+		instances, err := p.Discover(app)
+		return err == nil && containsID(instances, inst.ID)
+	})
+	t.Logf("heartbeat verified: instance still alive after %v", 4*time.Second)
 }
 
 func TestEureka_CloseStopsGoroutines(t *testing.T) {
@@ -252,6 +276,11 @@ func TestEureka_CloseStopsGoroutines(t *testing.T) {
 		t.Fatalf("watch: %v", err)
 	}
 
+	// Deregister first so the real Eureka server is left clean.
+	if err := p.Deregister(inst); err != nil {
+		t.Fatalf("deregister: %v", err)
+	}
+
 	// Close should stop all background goroutines
 	p.Close()
 
@@ -273,9 +302,10 @@ func TestEureka_ConcurrentRegister(t *testing.T) {
 		t.Skip("Eureka server not available at " + eurekaURL)
 	}
 
+	app := fmt.Sprintf("eureka-concurrent-svc-%d", time.Now().UnixNano())
 	p := New(Config{
 		ServerURL: eurekaURL,
-		AppName:   "eureka-concurrent-svc",
+		AppName:   app,
 	})
 	defer p.Close()
 
@@ -290,7 +320,7 @@ func TestEureka_ConcurrentRegister(t *testing.T) {
 			defer wg.Done()
 			inst := &discovery.ServiceInstance{
 				ID:     fmt.Sprintf("concurrent-%d-%d", idx, ts),
-				Name:   "eureka-concurrent-svc",
+				Name:   app,
 				IP:     "127.0.0.1",
 				Port:   148080 + idx,
 				Status: discovery.StatusUp,
@@ -304,16 +334,11 @@ func TestEureka_ConcurrentRegister(t *testing.T) {
 	}
 	wg.Wait()
 
-	time.Sleep(500 * time.Millisecond)
-
-	found, err := p.Discover("eureka-concurrent-svc")
-	if err != nil {
-		t.Fatalf("discover: %v", err)
-	}
-	if len(found) < n {
-		t.Fatalf("expected >=%d instances, got %d", n, len(found))
-	}
-	t.Logf("concurrent register: %d instances", len(found))
+	waitFor(t, 45*time.Second, "5 instances visible on Eureka", func() bool {
+		found, err := p.Discover(app)
+		return err == nil && len(found) >= n
+	})
+	t.Logf("concurrent register: %d instances visible on Eureka", n)
 
 	for _, inst := range instances {
 		if inst != nil {

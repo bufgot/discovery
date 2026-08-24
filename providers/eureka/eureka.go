@@ -39,6 +39,16 @@ type Config struct {
 	CacheRefreshInterval time.Duration
 }
 
+// cacheEntry holds a cached instance list plus the time it was fetched, so
+// Discover can serve fresh-enough data without permanently pinning stale
+// results. Without a refresh window, a single cold-start fetch would pin the
+// list forever (Eureka's own response cache can lag ~30s, so an immediately
+// cached empty/old list would never reflect later registrations).
+type cacheEntry struct {
+	instances []*discovery.ServiceInstance
+	fetchedAt time.Time
+}
+
 // Provider implements discovery.Discovery for Eureka.
 type Provider struct {
 	cfg        Config
@@ -46,7 +56,7 @@ type Provider struct {
 	mu         sync.RWMutex
 
 	// Cached instance lists, keyed by service name (app ID in Eureka terms).
-	cache map[string][]*discovery.ServiceInstance
+	cache map[string]*cacheEntry
 
 	// Active registrations track which instances are registered so we can send heartbeats.
 	registrations map[string]*discovery.ServiceInstance
@@ -76,7 +86,7 @@ func New(cfg Config) *Provider {
 	p := &Provider{
 		cfg:           cfg,
 		httpClient:    &http.Client{Timeout: 10 * time.Second},
-		cache:         make(map[string][]*discovery.ServiceInstance),
+		cache:         make(map[string]*cacheEntry),
 		registrations: make(map[string]*discovery.ServiceInstance),
 		watchers:      make(map[string][]chan []*discovery.ServiceInstance),
 		ctx:           ctx,
@@ -164,27 +174,30 @@ func (p *Provider) Deregister(instance *discovery.ServiceInstance) error {
 }
 
 // Discover returns all instances for the given service name.
-// Results are served from the local cache.
+// Results are served from the local cache; cached entries expire after
+// CacheRefreshInterval so later registrations eventually become visible.
 func (p *Provider) Discover(serviceName string) ([]*discovery.ServiceInstance, error) {
 	p.mu.RLock()
-	cached, ok := p.cache[serviceName]
+	entry, ok := p.cache[serviceName]
 	p.mu.RUnlock()
 
-	if !ok {
-		// Cold start: fetch from Eureka immediately
+	// Cold start, or the cached list is stale: fetch from Eureka again.
+	if !ok || time.Since(entry.fetchedAt) > p.cfg.CacheRefreshInterval {
 		instances, err := p.fetchInstances(serviceName)
 		if err != nil {
+			// Keep serving the previous list if a refresh fails.
+			if ok {
+				return entry.instances, nil
+			}
 			return nil, err
 		}
-		if len(instances) > 0 {
-			p.mu.Lock()
-			p.cache[serviceName] = instances
-			p.mu.Unlock()
-		}
+		p.mu.Lock()
+		p.cache[serviceName] = &cacheEntry{instances: instances, fetchedAt: time.Now()}
+		p.mu.Unlock()
 		return instances, nil
 	}
 
-	return cached, nil
+	return entry.instances, nil
 }
 
 // Watch starts monitoring instance changes for the given service name.
@@ -242,8 +255,11 @@ func (p *Provider) refreshLoop() {
 			}
 
 			p.mu.Lock()
-			old := p.cache[name]
-			p.cache[name] = instances
+			var old []*discovery.ServiceInstance
+			if e, ok := p.cache[name]; ok {
+				old = e.instances
+			}
+			p.cache[name] = &cacheEntry{instances: instances, fetchedAt: time.Now()}
 			p.mu.Unlock()
 
 			// Notify watchers only if instances changed
@@ -284,7 +300,8 @@ func (p *Provider) heartbeatLoop(instance *discovery.ServiceInstance) {
 			return // Deregistered, stop heartbeat
 		}
 
-		url := fmt.Sprintf("%s/apps/%s/%s", p.cfg.ServerURL, instance.Name, instance.ID)
+		// Eureka renew/heartbeat: PUT /apps/{app}/{id}?status=UP
+		url := fmt.Sprintf("%s/apps/%s/%s?status=UP", p.cfg.ServerURL, instance.Name, instance.ID)
 		req, _ := http.NewRequest("PUT", url, nil)
 		resp, err := p.httpClient.Do(req)
 		if err != nil {
@@ -335,11 +352,13 @@ func (p *Provider) fetchInstances(serviceName string) ([]*discovery.ServiceInsta
 				HostName   string `json:"hostName"`
 				IPAddr     string `json:"ipAddr"`
 				Port       struct {
-					Value int  `json:"$"`
-					Label bool `json:"@enabled"`
+					Value int `json:"$"`
 				} `json:"port"`
-				Status     string            `json:"status"`
-				Metadata   map[string]string `json:"metadata"`
+				Status string `json:"status"`
+				// Eureka may serialize metadata as an object
+				// (e.g. {"@class":"java.util.Collections$EmptyMap"}) rather than
+				// a flat string map, so decode loosely.
+				Metadata map[string]interface{} `json:"metadata"`
 			} `json:"instance"`
 		} `json:"application"`
 	}
@@ -353,9 +372,11 @@ func (p *Provider) fetchInstances(serviceName string) ([]*discovery.ServiceInsta
 		if inst.Status != "UP" {
 			continue
 		}
-		meta := inst.Metadata
-		if meta == nil {
-			meta = make(map[string]string)
+		meta := make(map[string]string)
+		for k, v := range inst.Metadata {
+			if s, ok := v.(string); ok {
+				meta[k] = s
+			}
 		}
 		instances = append(instances, &discovery.ServiceInstance{
 			ID:       inst.InstanceID,
@@ -371,27 +392,62 @@ func (p *Provider) fetchInstances(serviceName string) ([]*discovery.ServiceInsta
 }
 
 // buildRegistrationJSON builds the Eureka registration JSON body.
+//
+// A real Eureka server (Spring Cloud Netflix) requires:
+//   - the payload wrapped in an outer "instance" object;
+//   - the instance to carry a polymorphic dataCenterInfo with the "@class"
+//     discriminator (e.g. com.netflix.appinfo.InstanceInfo$DefaultDataCenterInfo
+//     with name "MyOwn" for non-AWS data centers).
+//
+// Without these the server rejects the registration (typically 400).
 func (p *Provider) buildRegistrationJSON(instance *discovery.ServiceInstance) interface{} {
-	return struct {
-		InstanceID string `json:"instanceId"`
-		HostName   string `json:"hostName"`
-		App        string `json:"app"`
-		IPAddr     string `json:"ipAddr"`
-		Port       struct {
-			Value   int  `json:"$"`
-			Enabled bool `json:"@enabled"`
-		} `json:"port"`
-		Status string `json:"status"`
-	}{
-		InstanceID: instance.ID,
-		HostName:   instance.IP,
-		App:        instance.Name,
-		IPAddr:     instance.IP,
-		Port: struct {
-			Value   int  `json:"$"`
-			Enabled bool `json:"@enabled"`
-		}{Value: instance.Port, Enabled: true},
-		Status: instance.Status,
+	app := instance.Name
+	if app == "" {
+		app = p.cfg.AppName
+	}
+
+	// Lease: renewal interval follows the configured heartbeat interval,
+	// duration is 3x so the lease survives a few missed heartbeats.
+	renewal := 30
+	if instance.TTL > 0 {
+		renewal = int(instance.TTL.Seconds())
+	}
+	duration := renewal * 3
+	if duration < 90 {
+		duration = 90
+	}
+
+	meta := instance.Metadata
+	if meta == nil {
+		meta = map[string]string{}
+	}
+
+	return map[string]interface{}{
+		"instance": map[string]interface{}{
+			"instanceId": instance.ID,
+			"hostName":   instance.IP,
+			"app":        app,
+			"ipAddr":     instance.IP,
+			"vipAddress": app,
+			"port": map[string]interface{}{
+				"$":        fmt.Sprintf("%d", instance.Port),
+				"@enabled": fmt.Sprintf("%t", instance.Port > 0),
+			},
+			"securePort": map[string]interface{}{
+				"$":        "443",
+				"@enabled": "false",
+			},
+			"status": instance.Status,
+			"dataCenterInfo": map[string]interface{}{
+				"@class": "com.netflix.appinfo.InstanceInfo$DefaultDataCenterInfo",
+				"name":   "MyOwn",
+			},
+			"leaseInfo": map[string]interface{}{
+				"renewalIntervalInSecs": renewal,
+				"durationInSecs":        duration,
+			},
+			"metadata": meta,
+		},
 	}
 }
 
